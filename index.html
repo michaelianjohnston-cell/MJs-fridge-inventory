@@ -635,11 +635,15 @@ function renderModal() {
 }
 
 // ---------- Mutations ----------
-function mutate(fn) {
+// Every change is recorded as an operation that can be re-applied on top of the
+// latest saved data, so a save never replaces things another phone added.
+function mutate(fn, { rerender = true } = {}) {
   if (!canWrite) return;
-  fn();
-  render();
-  store && store.save(state);
+  const ctxOpen = openId; // the drawer this change was made in
+  const op = () => { const keep = openId; openId = ctxOpen; try { fn(); } finally { openId = keep; } };
+  op();
+  if (rerender) render();
+  store && store.change(op);
 }
 function addItem(name, qty) {
   name = name.trim(); if (!name) return;
@@ -685,13 +689,14 @@ $("#board").addEventListener("input", e => {
   fit(ta);
   const { day, meal } = ta.dataset;
   const v = ta.value.replace(/\n/g, " ").slice(0, 80);
-  const meals = { ...(state.meals || {}) };
-  const d = { ...(meals[day] || {}) };
-  if (v.trim()) d[meal] = v; else delete d[meal];
-  if (Object.keys(d).length) meals[day] = d; else delete meals[day];
-  state.meals = meals;
-  store && store.save(state); // no full re-render, so typing isn't interrupted
-  $("#meals-clear").style.display = Object.keys(meals).length ? "" : "none";
+  mutate(() => {
+    const meals = { ...(state.meals || {}) };
+    const d = { ...(meals[day] || {}) };
+    if (v.trim()) d[meal] = v; else delete d[meal];
+    if (Object.keys(d).length) meals[day] = d; else delete meals[day];
+    state.meals = meals;
+  }, { rerender: false }); // no full re-render, so typing isn't interrupted
+  $("#meals-clear").style.display = Object.keys(state.meals || {}).length ? "" : "none";
 });
 $("#board").addEventListener("keydown", e => { // Enter moves to the next box instead of a new line
   if (e.key === "Enter" && e.target.tagName === "TEXTAREA") {
@@ -799,7 +804,8 @@ function renderShopping() {
 $("#shop-list").addEventListener("change", e => {
   if (e.target.type !== "checkbox") return;
   const id = e.target.closest(".shop-item").dataset.sid;
-  mutate(() => { state.shopping = shopList().map(s => s.id === id ? { ...s, done: e.target.checked } : s); });
+  const done = e.target.checked;
+  mutate(() => { state.shopping = shopList().map(s => s.id === id ? { ...s, done } : s); });
 });
 $("#shop-list").addEventListener("click", e => {
   const b = e.target.closest("button[data-sact=del]"); if (!b) return;
@@ -881,64 +887,112 @@ function localStore() {
   const KEY = "fridge-inventory-v1";
   try { state = sanitize(JSON.parse(localStorage.getItem(KEY) || "null")); } catch {}
   render();
-  return { save(s) { try { localStorage.setItem(KEY, JSON.stringify(s)); } catch {} } };
+  return { change() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} } };
 }
 
 function supabaseStore(cfg) {
   const baseUrl = cfg.url.replace(/\/rest\/v1\/?$/, "").replace(/\/+$/, "");
   const client = window.supabase.createClient(baseUrl, cfg.anonKey);
   const TABLE = "fridge_state", ROW = cfg.household || "main";
-  let writing = false, pending = null, timer = null, lastSaved = null;
+  const clone = o => JSON.parse(JSON.stringify(o));
 
-  function apply(data) {
-    if (pending || writing) return; // our own edit in flight; don't clobber it
-    const next = sanitize(data);
-    const json = JSON.stringify(next);
-    if (json === lastSaved) return;
-    state = next; lastSaved = json; render();
+  // server = the last copy we know is in the database, stamp = its updated_at.
+  // ops = changes made here that aren't saved yet. What you see = server + ops.
+  let server = null, stamp = null, loaded = false;
+  let ops = [], flushing = false, timer = null, missed = false, loadFails = 0, saveFails = 0;
+
+  function rebase() {
+    state = sanitize(clone(server));
+    for (const op of ops) { try { op(); } catch {} }
+    render();
   }
+  function adopt(row) {
+    server = sanitize(row ? row.data : null);
+    stamp = row ? row.updated_at : null;
+    loaded = true;
+    rebase();
+  }
+  async function fetchRow() {
+    const { data, error } = await client.from(TABLE).select("data, updated_at").eq("id", ROW).maybeSingle();
+    if (error) throw error;
+    return data;
+  }
+
+  let loadRetry = null;
   async function load() {
-    const { data, error } = await client.from(TABLE).select("data").eq("id", ROW).maybeSingle();
-    if (error) { setStatus("Couldn't load saved data — check your connection."); return; }
-    setStatus("");
-    apply(data ? data.data : null);
+    if (flushing) { missed = true; return; } // the save in progress will catch up
+    try {
+      const row = await fetchRow();
+      if (flushing) { missed = true; return; }
+      if (!loaded || !row || row.updated_at !== stamp) adopt(row);
+      loadFails = 0; clearTimeout(loadRetry);
+      if (!saveFails) setStatus("");
+      if (ops.length) schedule(0);
+    } catch (err) {
+      loadFails++;
+      setStatus(loaded
+        ? "Can't reach the database — showing what was last loaded. Retrying…"
+        : "Can't reach the database yet — retrying. Anything you add will be saved once it connects, without replacing what's already there.");
+      clearTimeout(loadRetry);
+      loadRetry = setTimeout(load, Math.min(30000, 2000 * loadFails));
+    }
+  }
+
+  function schedule(ms = 350) { // batch rapid +/− taps into one save
+    clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; flush(); }, ms);
   }
   async function flush() {
-    if (writing || !pending) return;
-    const body = pending; pending = null; writing = true;
-    const json = JSON.stringify(body);
+    // Never save until we've read what's actually in the database.
+    if (flushing || !loaded || !ops.length) return;
+    flushing = true;
+    const n = ops.length, body = clone(state), now = new Date().toISOString();
+    let retryIn = 0;
     try {
-      if (json !== lastSaved) {
-        const { error } = await client.from(TABLE)
-          .upsert({ id: ROW, data: body, updated_at: new Date().toISOString() });
-        if (error) throw error;
-        lastSaved = json;
+      // Only write if nobody else has saved since we last read (compare updated_at).
+      const res = stamp
+        ? await client.from(TABLE).update({ data: body, updated_at: now }).eq("id", ROW).eq("updated_at", stamp).select("updated_at")
+        : await client.from(TABLE).insert({ id: ROW, data: body, updated_at: now }).select("updated_at");
+      if (res.error && res.error.code !== "23505") throw res.error;
+      if (!res.error && res.data && res.data.length) {
+        server = body; stamp = res.data[0].updated_at;
+        ops.splice(0, n);
+        saveFails = 0; setStatus("");
+      } else {
+        // Someone else saved first: fetch their version and re-apply our changes on top.
+        adopt(await fetchRow());
+        retryIn = 50 + Math.random() * 300;
       }
-      setStatus("");
     } catch (err) {
-      pending = pending || body;
-      setStatus("Couldn't save — retrying…");
-      setTimeout(flush, 2000 + Math.random() * 2000);
-    } finally { writing = false; if (pending && !timer) flush(); }
+      saveFails++;
+      setStatus("Couldn't save — retrying… (your changes are kept on this screen)");
+      retryIn = Math.min(30000, 2000 * saveFails);
+    } finally {
+      flushing = false;
+      if (missed) { missed = false; load(); }
+      else if (ops.length) schedule(retryIn || 350);
+    }
   }
 
   load();
   // Live updates from other phones/browsers
   client.channel("fridge-" + ROW)
     .on("postgres_changes", { event: "*", schema: "public", table: TABLE, filter: "id=eq." + ROW },
-        payload => { if (payload.new && payload.new.data) apply(payload.new.data); })
+        payload => {
+          const row = payload.new;
+          if (!row || !row.data || row.updated_at === stamp) return; // our own save
+          if (flushing) { missed = true; return; }
+          adopt(row);
+          if (ops.length) schedule();
+        })
     .subscribe();
   // Safety net: refresh when the tab comes back into view, and every 30s
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
   setInterval(() => { if (!document.hidden) load(); }, 30000);
+  // Warn before closing the page with unsaved changes
+  addEventListener("beforeunload", e => { if (ops.length) { e.preventDefault(); e.returnValue = ""; } });
 
-  return {
-    save(s) {
-      pending = JSON.parse(JSON.stringify(s));
-      clearTimeout(timer);
-      timer = setTimeout(() => { timer = null; flush(); }, 350); // batch rapid +/− taps
-    },
-  };
+  return { change(op) { ops.push(op); schedule(); } };
 }
 
 render();
